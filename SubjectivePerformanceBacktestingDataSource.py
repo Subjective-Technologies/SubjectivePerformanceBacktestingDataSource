@@ -1,50 +1,75 @@
-import time
-from subjective_abstract_data_source_package.SubjectiveDataSource import SubjectiveDataSource
-from brainboost_data_source_logger_package.BBLogger import BBLogger
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from subjective_abstract_data_source_package import SubjectiveDataSource
+
+from trading_contracts.plugin_support import icon_for
 
 
 class SubjectivePerformanceBacktestingDataSource(SubjectiveDataSource):
-    connection_type = "Backtesting"
-    connection_fields = ["strategy", "symbol", "start_date", "end_date"]
-    icon_svg = "<svg width='24' height='24' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'><circle cx='12' cy='12' r='9' fill='#2d6a4f'/><path d='M7 12h10' stroke='#ffffff' stroke-width='2'/></svg>"
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
 
-    def get_icon(self):
-        return self.icon_svg
+    @classmethod
+    def connection_schema(cls):
+        return {"starting_cash": {"type": "number", "label": "Starting Cash", "default": 1000}, "fee_pct": {"type": "number", "label": "Fee Percent", "default": 0}}
 
-    def get_connection_data(self):
-        return {"connection_type": self.connection_type, "fields": list(self.connection_fields)}
+    @classmethod
+    def request_schema(cls):
+        return {"klines": {"type": "array", "label": "Klines", "required": True}, "orders": {"type": "array", "label": "Orders", "required": True}}
 
-    def _emit_result(self, result):
-        if result is None:
-            self.set_total_items(0)
-            self.set_processed_items(0)
-            return
-        if isinstance(result, (list, tuple)):
-            self.set_total_items(len(result))
-            self.set_processed_items(0)
-            for item in result:
-                self.update(item)
-                self.increment_processed_items()
-            return
-        self.set_total_items(1)
-        self.set_processed_items(0)
-        self.update(result)
-        self.increment_processed_items()
+    @classmethod
+    def output_schema(cls):
+        return {"pnl": {"type": "number", "label": "PnL"}, "realized_pnl": {"type": "number", "label": "Realized PnL"}, "ending_cash": {"type": "number", "label": "Ending Cash"}, "positions": {"type": "object", "label": "Positions"}, "trades": {"type": "array", "label": "Trades"}, "error": {"type": "text", "label": "Error"}}
 
-    def fetch(self):
-        start = time.perf_counter()
-        if self.status_callback:
-            self.status_callback(self.get_name(), "fetch_started")
-        from com_goldenthinker_trade_database.MongoConnector import MongoConnector
+    @classmethod
+    def icon(cls):
+        return icon_for(__file__)
 
-        signals = MongoConnector.get_instance().query_collection(collection_name="signals", query={})
-        performance = MongoConnector.get_instance().query_collection(collection_name="signal_performance", query={})
-        self._emit_result({"signals_count": signals.count(), "performance_count": performance.count()})
-        duration = time.perf_counter() - start
-        self.set_total_processing_time(duration)
-        self.set_fetch_completed(True)
-        if self.progress_callback:
-            self.progress_callback(self.get_name(), self.get_total_to_process(), self.get_total_processed(), self.estimated_remaining_time())
-        if self.status_callback:
-            self.status_callback(self.get_name(), "fetch_completed")
-        BBLogger.log(f"Fetch completed for {self.get_name()}")
+    def run(self, request):
+        request = request or {}
+        try:
+            candles = request.get("klines") or []
+            price_by_symbol_time = {
+                (str(item.get("symbol", "")).upper(), int(item.get("open_time", index))): Decimal(str(item.get("close", item.get("last", 0))))
+                for index, item in enumerate(candles)
+            }
+            latest_by_symbol = {}
+            for item in candles:
+                latest_by_symbol[str(item.get("symbol", "")).upper()] = Decimal(str(item.get("close", item.get("last", 0))))
+            cash = Decimal(str(request.get("starting_cash", self._connection.get("starting_cash", 1000))))
+            fee_pct = Decimal(str(request.get("fee_pct", self._connection.get("fee_pct", 0))))
+            positions, cost, trades = {}, {}, []
+            realized = Decimal("0")
+            for index, order in enumerate(request.get("orders") or []):
+                symbol = str(order["symbol"]).upper()
+                order_time = int(order.get("open_time", index))
+                price = Decimal(str(order.get("price") or price_by_symbol_time.get((symbol, order_time)) or latest_by_symbol.get(symbol, 0)))
+                if price <= 0:
+                    raise ValueError(f"price unavailable for {symbol}")
+                qty = Decimal(str(order.get("qty") or (Decimal(str(order.get("quote_amt", 0))) / price)))
+                fee = qty * price * fee_pct / Decimal("100")
+                if order["side"].upper() == "BUY":
+                    cash -= qty * price + fee
+                    positions[symbol] = positions.get(symbol, Decimal("0")) + qty
+                    cost[symbol] = cost.get(symbol, Decimal("0")) + qty * price + fee
+                else:
+                    held = positions.get(symbol, Decimal("0"))
+                    sold = min(qty, held)
+                    average_cost = cost.get(symbol, Decimal("0")) / held if held else Decimal("0")
+                    proceeds = sold * price
+                    sell_fee = sold * price * fee_pct / Decimal("100")
+                    cash += proceeds - sell_fee
+                    realized += proceeds - sell_fee - sold * average_cost
+                    positions[symbol] = held - sold
+                    cost[symbol] = cost.get(symbol, Decimal("0")) - sold * average_cost
+                trade_fee = fee if order["side"].upper() == "BUY" else sold * price * fee_pct / Decimal("100")
+                trades.append({"symbol": symbol, "side": order["side"].upper(), "qty": str(qty), "price": str(price), "fee": str(trade_fee)})
+            equity = cash + sum(qty * latest_by_symbol.get(symbol, Decimal("0")) for symbol, qty in positions.items())
+            starting = Decimal(str(request.get("starting_cash", self._connection.get("starting_cash", 1000))))
+            return {"pnl": float(equity - starting), "realized_pnl": float(realized), "ending_cash": float(cash), "positions": {key: str(value) for key, value in positions.items()}, "trades": trades, "error": ""}
+        except Exception as exc:
+            return {"pnl": 0.0, "realized_pnl": 0.0, "ending_cash": 0.0, "positions": {}, "trades": [], "error": str(exc)}
